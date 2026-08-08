@@ -6,17 +6,21 @@ Exposes the entire Libredesk REST API (54 endpoints) as MCP tools, generated dyn
 
 ## Tools
 
-All Libredesk REST endpoints become tools. Highlights:
+All Libredesk REST endpoints become tools — **24 read (`GET`) and 30 write**. Highlights:
 
 - **Conversations** — `get_all_conversations`, `get_conversation`, `send_message`, `update_conversation_status`, `update_conversation_priority`, `update_conversationtags`, `update_user_assignee`, `update_team_assignee`, `search_conversations`, ...
 - **Contacts** — `get_contacts`, `get_contact`, `update_contact`, `block_contact`, `search_contacts`, `get_contact_notes`, `create_contact_note`
-- **Agents** — `get_agents`, `get_current_agent`, `create_agent`, `update_agent`, `generate_a_p_i_key`, `revoke_a_p_i_key`
+- **Agents** — `get_agents`, `get_current_agent`, `create_agent`, `update_agent`, `generate_apikey`, `revoke_apikey`
 - **Teams** — `get_teams`, `create_team`, `update_team`, `delete_team`
 - **Status & Priority** — `get_statuses`, `get_priorities`, `create_status`, `update_status`
-- **AI** — `a_i_completion`, `get_a_i_prompts`, `update_a_i_provider`
+- **AI** — `aicompletion`, `get_aiprompts`, `update_aiprovider`
 - **Search** — `search_conversations`, `search_contacts`, `search_messages`
 - **Media** — `media_upload`
 - **Health** — `health_check`
+
+The startup banner on stderr reports how many tools were registered. Misspelling a
+name in `LIBREDESK_TOOLS_ALLOW`/`LIBREDESK_TOOLS_DENY` is a fatal error rather than a
+silently-ignored rule.
 
 ## Setup
 
@@ -76,13 +80,159 @@ Add to your MCP host's config (Cursor, Claude Desktop, etc.):
 
 ## Environment variables
 
-| Variable | Required | Description |
-|---|---|---|
-| `LIBREDESK_URL` | yes | Base URL of your Libredesk instance, no trailing slash. e.g. `http://localhost:9000` |
-| `LIBREDESK_API_KEY` | yes | Agent API key from the Libredesk admin UI |
-| `LIBREDESK_API_SECRET` | yes | Agent API secret paired with the key |
+| Variable | Required | Default | Description |
+|---|---|---|---|
+| `LIBREDESK_URL` | yes | — | Base URL of your Libredesk instance, no trailing slash. e.g. `http://localhost:9000`. Must be `http://` or `https://`. |
+| `LIBREDESK_API_KEY` | yes | — | Agent API key from the Libredesk admin UI |
+| `LIBREDESK_API_SECRET` | yes | — | Agent API secret paired with the key |
+| `LIBREDESK_UPLOAD_ROOT` | no | *(unset — uploads disabled)* | `:`-separated absolute directories that `media_upload` / `update_contact` may read files from. **Unset means no file may be read from disk.** |
+| `LIBREDESK_MAX_UPLOAD_BYTES` | no | `26214400` (25 MiB) | Maximum size of a single uploaded file |
+| `LIBREDESK_READONLY` | no | `0` | `1`/`true`/`yes` registers only the 24 `GET` tools |
+| `LIBREDESK_TOOLS_ALLOW` | no | *(all)* | Comma-separated allowlist of tool names; everything else is hidden |
+| `LIBREDESK_TOOLS_DENY` | no | *(none)* | Comma-separated denylist of tool names |
+| `LIBREDESK_TIMEOUT_MS` | no | `30000` | Per-request timeout |
+| `LIBREDESK_TRANSPORT` | no | `stdio` | `stdio` or `http` (Streamable HTTP) |
+
+### Streamable HTTP only (`LIBREDESK_TRANSPORT=http`)
+
+| Variable | Required | Default | Description |
+|---|---|---|---|
+| `LIBREDESK_HTTP_TOKEN` | **yes** | — | Shared bearer token. Minimum 24 chars; the server refuses to start without it. |
+| `LIBREDESK_HTTP_HOST` | no | `127.0.0.1` | Bind address |
+| `LIBREDESK_HTTP_PORT` | no | `9100` | Bind port |
+| `LIBREDESK_HTTP_PATH` | no | `/mcp` | Endpoint path |
+| `LIBREDESK_HTTP_MAX_BODY_BYTES` | no | `4194304` (4 MiB) | Requests declaring a larger body get `413` |
+
+## Transports
+
+### stdio (default)
+
+The server runs as a child process of your MCP client and talks over `stdin`/`stdout`.
+No port is opened. This is the right choice for local clients (Claude Code, Claude
+Desktop, Cursor) and needs no configuration beyond the Libredesk credentials.
+
+### Streamable HTTP
+
+For a shared or remote deployment. Streaming responses use SSE *within* the Streamable
+HTTP transport; the deprecated standalone `/sse` transport is not implemented.
+
+```bash
+LIBREDESK_TRANSPORT=http \
+LIBREDESK_HTTP_HOST=0.0.0.0 \
+LIBREDESK_HTTP_PORT=9100 \
+LIBREDESK_HTTP_TOKEN="$(openssl rand -hex 32)" \
+LIBREDESK_URL=https://desk.example.com \
+LIBREDESK_API_KEY=ak_... LIBREDESK_API_SECRET=as_... \
+node dist/index.js
+```
+
+Secrets belong in an environment file, never in the repo or a shell history. Write the
+variables above into a `.env` and lock it down, then load it with Node's built-in flag —
+no `dotenv` dependency needed:
+
+```bash
+chmod 600 .env
+node --env-file=.env dist/index.js
+```
+
+Working from a source checkout, [`example.env`](example.env) is a commented starting
+point (`cp example.env .env`). It ships with the repository only, not with the npm
+package, whose contents are limited to `dist/` and this README. `.env` and `.env.*` are
+gitignored.
+
+Under systemd, prefer `EnvironmentFile=` so the values never appear in the unit file or
+in `ps`:
+
+```ini
+[Service]
+EnvironmentFile=/etc/libredesk-mcp.env   # chmod 600, owned by the service user
+ExecStart=/usr/bin/node /opt/libredesk-mcp/dist/index.js
+```
+
+Point a client at it with an `Authorization: Bearer <token>` header:
+
+```json
+{
+  "mcpServers": {
+    "libredesk": {
+      "type": "http",
+      "url": "http://libredesk-host:9100/mcp",
+      "headers": { "Authorization": "Bearer <LIBREDESK_HTTP_TOKEN>" }
+    }
+  }
+}
+```
+
+Endpoints:
+
+| Method | Path | Auth | Purpose |
+|---|---|---|---|
+| `POST` | `/mcp` | bearer | Initialize a session, then send JSON-RPC requests |
+| `GET` | `/mcp` | bearer | Server→client SSE stream (requires `Mcp-Session-Id`) |
+| `DELETE` | `/mcp` | bearer | Terminate a session |
+| `GET` | `/healthz` | none | Liveness probe; returns `{"status":"ok"}` and nothing else |
+
+Each session gets its own MCP server instance and a UUID session id. Requests carrying an
+unknown or terminated `Mcp-Session-Id` are rejected with `404`.
+
+**Network exposure is your responsibility.** The bearer token is the only application-layer
+control — there is deliberately **no `Host`/`Origin` allowlist**, so the endpoint works
+unchanged behind a private overlay network (Tailscale, WireGuard) or a reverse proxy.
+Run it on a private interface, and terminate TLS at a proxy if the traffic crosses any
+untrusted link. Do not expose this port to the public internet.
+
+The server exits with a clear error if `LIBREDESK_URL`, `LIBREDESK_API_KEY` or
+`LIBREDESK_API_SECRET` is missing or malformed, rather than starting up and failing
+on every call.
 
 Authentication uses Libredesk's token scheme: `Authorization: token <api_key>:<api_secret>`.
+
+## Security
+
+This server hands an LLM an authenticated connection to your helpdesk, and the data it
+returns (ticket bodies, contact names, notes) is **written by the public**. Treat every
+response as untrusted input capable of carrying prompt injection, and configure
+accordingly.
+
+**Grant the least privilege that works.** The API key is a real agent credential; the
+server can do anything that agent can, including `delete_team`, `revoke_apikey`,
+`generate_apikey` and `update_aiprovider`. For read-mostly assistants:
+
+```json
+"env": { "LIBREDESK_READONLY": "1" }
+```
+
+or pin an explicit allowlist:
+
+```json
+"env": { "LIBREDESK_TOOLS_ALLOW": "get_conversation,search_conversations,send_message" }
+```
+
+**File uploads are opt-in and confined.** `media_upload` and `update_contact` read a
+local file path chosen by the model. Without `LIBREDESK_UPLOAD_ROOT` they refuse to read
+anything. When set, paths are resolved with `realpath` *before* the containment check, so
+symlinks and `../` cannot escape the root, and directories and oversized files are
+rejected. Never point the root at a home directory — use a dedicated staging folder.
+
+**Over Streamable HTTP, every guarantee above still applies** — the tool policy, schema
+filtering and upload confinement live below the transport, so they are identical on stdio
+and HTTP. The endpoint additionally requires a bearer token (compared in constant time),
+caps request bodies, and drains rejected requests so a client that keeps uploading after a
+`401`/`413` cannot tie up a connection.
+
+**What the server will not do:**
+
+- Contact any host other than `LIBREDESK_URL`. Path and query parameters are
+  percent-encoded, so no argument can retarget the request, and redirects are
+  **not followed** (a `3xx` is reported instead of being chased to another origin).
+- Forward undeclared fields. Every request body is filtered against the OpenAPI schema
+  and unknown parameters are rejected, so extra properties (`role_id`, `enabled`, …)
+  cannot be smuggled into a write.
+- Log, persist, or place credentials in a URL. They are read from the environment and
+  sent only as an `Authorization` header.
+
+**Use `https://` for any non-loopback instance** — the key and secret are sent on every
+request, and the server warns on stderr if you use plaintext `http://` to a remote host.
 
 ## How it works
 
@@ -101,7 +251,24 @@ npm install
 npm run build       # tsc + copy openapi.json into dist/
 npm run dev         # tsx src/index.ts (live TypeScript)
 npm start           # node dist/index.js
+npm test            # builds, then runs the suite against dist/
 ```
+
+### Tests
+
+`npm test` runs 44 checks on the built artifact with the Node test runner — no test
+dependencies. They are security regression tests: each one pins a property that was a real
+defect at some point, so a failure means a guarantee documented above has been lost.
+
+- `test/stdio.test.mjs` — startup validation, closed schemas, body filtering, upload
+  confinement (outside-root, escaping symlink, traversal, directory, size cap), path-param
+  encoding, redirect refusal, timeouts, and the read-only/allow/deny policy.
+- `test/http.test.mjs` — bearer auth (including a wrong token of identical length, which
+  would pass under a non-constant-time compare), routing, oversized bodies, session
+  isolation and termination, secret hygiene, clean SIGTERM shutdown.
+
+Both spawn a stand-in Libredesk on an ephemeral port and assert on what actually left the
+process, so "no secret reached the network" is verified rather than assumed.
 
 Refresh the bundled OpenAPI spec:
 
