@@ -24,6 +24,40 @@ async function raw(path, opts = {}) {
   return { status: res.status, wwwAuthenticate: res.headers.get("www-authenticate"), body: await res.text() };
 }
 
+/**
+ * Asserts the server refused an oversized upload.
+ *
+ * Two outcomes are both correct and which one happens is a race: the server
+ * replies 413 and closes, and the client either reads that response or is still
+ * writing when the socket goes away and sees EPIPE/ECONNRESET. Cutting the
+ * upload off mid-write is the better of the two — it stops the transfer instead
+ * of absorbing megabytes — so accept either, then prove the server is still
+ * healthy rather than hung or dead.
+ */
+async function assertUploadRefused(body, extra = {}) {
+  let outcome;
+  try {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: { ...JSON_HEADERS, Authorization: `Bearer ${TOKEN}` },
+      body,
+      ...extra,
+    });
+    outcome = `status ${res.status}`;
+    assert.equal(res.status, 413);
+  } catch (err) {
+    const code = err?.cause?.code ?? "";
+    assert.ok(
+      ["EPIPE", "ECONNRESET", "UND_ERR_SOCKET"].includes(code),
+      `expected 413 or a severed upload, got: ${err?.cause?.message ?? err}`,
+    );
+    outcome = `upload severed (${code})`;
+  }
+
+  const health = await raw("/healthz");
+  assert.equal(health.status, 200, `server unhealthy after refusing upload (${outcome})`);
+}
+
 function connect() {
   const transport = new StreamableHTTPClientTransport(new URL(endpoint), {
     requestInit: { headers: { Authorization: `Bearer ${TOKEN}` } },
@@ -145,14 +179,9 @@ describe("routing and request guards", () => {
     assert.deepEqual(JSON.parse(res.body), { status: "ok" });
   });
 
-  it("rejects an oversized body without stalling the connection", async () => {
+  it("rejects an oversized body with a declared Content-Length", async () => {
     const huge = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { pad: "x".repeat(5 * 1024 * 1024) } });
-    const res = await raw("/mcp", {
-      method: "POST",
-      headers: { ...JSON_HEADERS, Authorization: `Bearer ${TOKEN}` },
-      body: huge,
-    });
-    assert.equal(res.status, 413);
+    await assertUploadRefused(huge);
   });
 
   it("caps a chunked body that declares no Content-Length", async () => {
@@ -163,13 +192,7 @@ describe("routing and request guards", () => {
         controller.close();
       },
     });
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: { ...JSON_HEADERS, Authorization: `Bearer ${TOKEN}` },
-      body: oversized,
-      duplex: "half",
-    });
-    assert.equal(res.status, 413);
+    await assertUploadRefused(oversized, { duplex: "half" });
   });
 
   it("400s a body that is not valid JSON", async () => {
