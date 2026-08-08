@@ -1,5 +1,9 @@
 node_modules
 dist
 *.log
-.env
 .DS_Store
+
+# Secrets — never commit. The tracked template is example.env, which
+# deliberately does not match these patterns.
+.env
+.env.*
