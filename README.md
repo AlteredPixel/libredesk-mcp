@@ -126,14 +126,19 @@ LIBREDESK_API_KEY=ak_... LIBREDESK_API_SECRET=as_... \
 node dist/index.js
 ```
 
-Secrets belong in an environment file, never in the repo or a shell history. Copy
-[`example.env`](example.env), fill it in, and lock it down — `.env` and `.env.*` are
-gitignored:
+Secrets belong in an environment file, never in the repo or a shell history. Write the
+variables above into a `.env` and lock it down, then load it with Node's built-in flag —
+no `dotenv` dependency needed:
 
 ```bash
-cp example.env .env && chmod 600 .env
-node --env-file=.env dist/index.js     # Node's built-in loader, no dotenv dependency
+chmod 600 .env
+node --env-file=.env dist/index.js
 ```
+
+Working from a source checkout, [`example.env`](example.env) is a commented starting
+point (`cp example.env .env`). It ships with the repository only, not with the npm
+package, whose contents are limited to `dist/` and this README. `.env` and `.env.*` are
+gitignored.
 
 Under systemd, prefer `EnvironmentFile=` so the values never appear in the unit file or
 in `ps`:

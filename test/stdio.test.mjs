@@ -250,6 +250,14 @@ describe("tool exposure policy", () => {
     client.kill();
   });
 
+  it("an empty allowlist exposes nothing rather than everything", async () => {
+    // Regression: a truthiness check made LIBREDESK_TOOLS_ALLOW="" fall back to "all".
+    const client = stdioClient({ ...base, LIBREDESK_TOOLS_ALLOW: "" });
+    await client.init();
+    assert.equal((await client.listTools()).length, 0);
+    client.kill();
+  });
+
   it("allowlist keeps exactly the named tools", async () => {
     const client = stdioClient({ ...base, LIBREDESK_TOOLS_ALLOW: "health_check,get_teams" });
     await client.init();

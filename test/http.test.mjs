@@ -98,6 +98,27 @@ describe("bearer authentication", () => {
     assert.equal(res.status, 401);
   });
 
+  it("does not backtrack on a header padded with spaces", async () => {
+    // Regression: `Bearer +(.+)` backtracked polynomially on input like this.
+    const started = Date.now();
+    const res = await raw("/mcp", {
+      method: "POST",
+      headers: { ...JSON_HEADERS, Authorization: `Bearer ${" ".repeat(50000)}` },
+      body: INITIALIZE,
+    });
+    assert.equal(res.status, 401);
+    assert.ok(Date.now() - started < 2000, "auth check should not be super-linear");
+  });
+
+  it("accepts a token padded with extra spaces after the scheme", async () => {
+    const res = await raw("/mcp", {
+      method: "POST",
+      headers: { ...JSON_HEADERS, Authorization: `Bearer    ${TOKEN}` },
+      body: INITIALIZE,
+    });
+    assert.notEqual(res.status, 401);
+  });
+
   it("rejects a non-Bearer scheme", async () => {
     const res = await raw("/mcp", {
       method: "POST",
@@ -132,6 +153,32 @@ describe("routing and request guards", () => {
       body: huge,
     });
     assert.equal(res.status, 413);
+  });
+
+  it("caps a chunked body that declares no Content-Length", async () => {
+    // Regression: the guard only read Content-Length, so chunked transfer bypassed it.
+    const oversized = new ReadableStream({
+      start(controller) {
+        for (let i = 0; i < 12; i++) controller.enqueue(new TextEncoder().encode("x".repeat(512 * 1024)));
+        controller.close();
+      },
+    });
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: { ...JSON_HEADERS, Authorization: `Bearer ${TOKEN}` },
+      body: oversized,
+      duplex: "half",
+    });
+    assert.equal(res.status, 413);
+  });
+
+  it("400s a body that is not valid JSON", async () => {
+    const res = await raw("/mcp", {
+      method: "POST",
+      headers: { ...JSON_HEADERS, Authorization: `Bearer ${TOKEN}` },
+      body: "{not json",
+    });
+    assert.equal(res.status, 400);
   });
 
   it("404s an unknown session id", async () => {

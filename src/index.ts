@@ -166,7 +166,12 @@ function loadConfig(): Config {
     maxUploadBytes: parseIntEnv("LIBREDESK_MAX_UPLOAD_BYTES", DEFAULT_MAX_UPLOAD_BYTES),
     uploadRoots,
     readOnly: /^(1|true|yes)$/i.test(process.env.LIBREDESK_READONLY || ""),
-    allow: process.env.LIBREDESK_TOOLS_ALLOW ? new Set(parseListEnv("LIBREDESK_TOOLS_ALLOW")) : null,
+    // Presence, not truthiness: LIBREDESK_TOOLS_ALLOW="" must mean "allow nothing",
+    // never fall back to exposing every tool.
+    allow:
+      process.env.LIBREDESK_TOOLS_ALLOW !== undefined
+        ? new Set(parseListEnv("LIBREDESK_TOOLS_ALLOW"))
+        : null,
     deny: new Set(parseListEnv("LIBREDESK_TOOLS_DENY")),
     transport,
     http: transport === "http" ? loadHttpConfig() : null,
@@ -599,6 +604,8 @@ async function callOperation(cfg: Config, tool: ToolDef, args: Record<string, un
 
   if (res.status >= 300 && res.status < 400) {
     const location = res.headers.get("location") || "(none)";
+    // Discard the unread body, otherwise the socket stays tied up.
+    await res.body?.cancel();
     return `${meta}\n\nRefused to follow redirect to ${location}. Point LIBREDESK_URL at the final address instead.`;
   }
 
@@ -658,13 +665,21 @@ function buildMcpServer(cfg: Config, tools: ToolDef[], allTools: ToolDef[]): Ser
   return server;
 }
 
-/** Constant-time bearer token comparison, so the token cannot be recovered by timing. */
+const BEARER_SCHEME = "bearer ";
+
+/**
+ * Constant-time bearer token comparison, so the token cannot be recovered by timing.
+ * Parsed with plain string slicing rather than a regex: matching `Bearer +(.+)` against
+ * an attacker-supplied header backtracks polynomially on long runs of spaces.
+ */
 function isAuthorized(req: IncomingMessage, token: string): boolean {
-  const header = req.headers.authorization;
-  if (typeof header !== "string") return false;
-  const match = /^Bearer[ ]+(.+)$/i.exec(header.trim());
-  if (!match) return false;
-  const given = Buffer.from(match[1], "utf8");
+  const raw = req.headers.authorization;
+  if (typeof raw !== "string") return false;
+  const header = raw.trim();
+  if (header.length <= BEARER_SCHEME.length) return false;
+  if (header.slice(0, BEARER_SCHEME.length).toLowerCase() !== BEARER_SCHEME) return false;
+
+  const given = Buffer.from(header.slice(BEARER_SCHEME.length).trimStart(), "utf8");
   const expected = Buffer.from(token, "utf8");
   if (given.length !== expected.length) return false;
   return timingSafeEqual(given, expected);
@@ -693,6 +708,31 @@ function rpcError(
   sendJson(res, status, { jsonrpc: "2.0", error: { code, message }, id: null }, { Connection: "close", ...headers });
 }
 
+class BodyTooLargeError extends Error {}
+class MalformedBodyError extends Error {}
+
+/**
+ * Reads and parses a request body, aborting once `limit` bytes have arrived.
+ * Counting as we read is what actually enforces the cap: `Content-Length` alone
+ * is advisory and absent entirely under chunked transfer encoding.
+ */
+async function readCappedJsonBody(req: IncomingMessage, limit: number): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += (chunk as Buffer).length;
+    if (size > limit) throw new BodyTooLargeError();
+    chunks.push(chunk as Buffer);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) return undefined;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new MalformedBodyError();
+  }
+}
+
 async function startHttpTransport(cfg: Config, tools: ToolDef[], allTools: ToolDef[]): Promise<void> {
   const http = cfg.http!;
   const sessions = new Map<string, StreamableHTTPServerTransport>();
@@ -711,15 +751,32 @@ async function startHttpTransport(cfg: Config, tools: ToolDef[], allTools: ToolD
       return rpcError(req, res, 401, -32001, "Unauthorized", { "WWW-Authenticate": 'Bearer realm="libredesk-mcp"' });
     }
 
+    // Cheap pre-check when the client declares its size; the streaming cap below
+    // is what enforces the limit for chunked or mis-declared bodies.
     const declared = Number(req.headers["content-length"] ?? 0);
     if (Number.isFinite(declared) && declared > http.maxBodyBytes) {
       return rpcError(req, res, 413, -32600, `Request body exceeds ${http.maxBodyBytes} bytes`);
     }
 
+    let parsedBody: unknown;
+    if (req.method === "POST") {
+      try {
+        parsedBody = await readCappedJsonBody(req, http.maxBodyBytes);
+      } catch (err) {
+        if (err instanceof BodyTooLargeError) {
+          return rpcError(req, res, 413, -32600, `Request body exceeds ${http.maxBodyBytes} bytes`);
+        }
+        if (err instanceof MalformedBodyError) {
+          return rpcError(req, res, 400, -32700, "Parse error: request body is not valid JSON");
+        }
+        throw err;
+      }
+    }
+
     try {
       const sessionId = req.headers["mcp-session-id"];
       if (typeof sessionId === "string" && sessions.has(sessionId)) {
-        return await sessions.get(sessionId)!.handleRequest(req, res);
+        return await sessions.get(sessionId)!.handleRequest(req, res, parsedBody);
       }
       if (sessionId !== undefined) {
         return rpcError(req, res, 404, -32001, "Unknown or expired session");
@@ -745,7 +802,7 @@ async function startHttpTransport(cfg: Config, tools: ToolDef[], allTools: ToolD
         if (transport.sessionId) sessions.delete(transport.sessionId);
       };
       await buildMcpServer(cfg, tools, allTools).connect(transport);
-      await transport.handleRequest(req, res);
+      await transport.handleRequest(req, res, parsedBody);
     } catch (err) {
       console.error("[libredesk-mcp] request failed:", err instanceof Error ? err.message : err);
       if (!res.headersSent) rpcError(req, res, 500, -32603, "Internal server error");
@@ -790,6 +847,12 @@ async function main() {
   console.error(
     `[libredesk-mcp] ${tools.length}/${allTools.length} tools against ${cfg.baseUrl} (${policy})`,
   );
+  if (tools.length === 0) {
+    console.error(
+      "[libredesk-mcp] WARNING: no tools are exposed — check LIBREDESK_READONLY / " +
+        "LIBREDESK_TOOLS_ALLOW / LIBREDESK_TOOLS_DENY. An empty LIBREDESK_TOOLS_ALLOW allows nothing.",
+    );
+  }
 
   if (cfg.transport === "http") {
     await startHttpTransport(cfg, tools, allTools);
