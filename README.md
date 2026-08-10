@@ -187,6 +187,55 @@ on every call.
 
 Authentication uses Libredesk's token scheme: `Authorization: token <api_key>:<api_secret>`.
 
+## Docker
+
+The image is built from this repository and expects an existing Libredesk instance to
+point `LIBREDESK_URL` at — it does not ship one.
+
+```bash
+cp example.env .env && chmod 600 .env   # fill in URL, key, secret, HTTP token
+docker compose up -d --build
+curl http://127.0.0.1:9100/healthz       # {"status":"ok"}
+```
+
+[`docker-compose.yml`](docker-compose.yml) passes `.env` through untouched — every
+variable in [Environment variables](#environment-variables) behaves exactly as it does
+outside Docker. Your `.env` needs `LIBREDESK_TRANSPORT=http` and, because the app's
+`127.0.0.1` default would leave the listener reachable only from inside the container,
+`LIBREDESK_HTTP_HOST=0.0.0.0`. Port `9100` is published on all interfaces, so the
+endpoint answers at `http://<host>:9100/mcp` with the usual bearer token.
+
+The warnings in [Streamable HTTP](#streamable-http) still apply — there is no
+`Host`/`Origin` allowlist, so put it on a private network or behind a TLS-terminating
+proxy rather than on the public internet.
+
+The container runs as the unprivileged `node` user with a read-only root filesystem, all
+capabilities dropped and `no-new-privileges`; the server never writes to disk. Docker's
+health check polls `/healthz`, and `SIGTERM` triggers the existing graceful shutdown.
+
+If the container cannot resolve `LIBREDESK_URL` while the host can, it is usually the
+resolver: a host running `systemd-resolved` publishes `127.0.0.53`, which Docker cannot
+pass into a container, so it substitutes upstream resolvers that may not serve your
+internal or overlay-network names. The commented `dns:` entry in the compose file is
+there for that case.
+
+Uploads are off unless you opt in. Mount a dedicated staging directory read-only and
+point the variable at the **in-container** path — it must exist when the server starts:
+
+```yaml
+volumes:
+  - /var/lib/libredesk-mcp/uploads:/uploads:ro
+environment:
+  LIBREDESK_UPLOAD_ROOT: /uploads
+```
+
+For a local MCP client that speaks stdio, run the same image as a one-shot child process
+instead of a service — `-i` is required, and no port is opened:
+
+```bash
+docker run -i --rm --env-file .env -e LIBREDESK_TRANSPORT=stdio libredesk-mcp:local
+```
+
 ## Security
 
 This server hands an LLM an authenticated connection to your helpdesk, and the data it

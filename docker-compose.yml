@@ -1,0 +1,47 @@
+services:
+  libredesk-mcp:
+    build: .
+    image: libredesk-mcp:local
+    container_name: libredesk-mcp
+    restart: unless-stopped
+    init: true
+
+    # Everything the server reads comes from .env, unmodified.
+    # (cp example.env .env && chmod 600 .env)
+    env_file: .env
+
+    ports:
+      - "9100:9100"
+
+    # Optional. Only needed when the container must resolve names the host's
+    # upstream resolvers do not serve — e.g. Tailscale MagicDNS (*.ts.net) on a
+    # systemd-resolved host, whose 127.0.0.53 Docker cannot pass through.
+    # dns:
+    #   - 100.100.100.100
+
+    # The server never writes to disk.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+    # Uploads are opt-in. Mount the staging directory read-only and point
+    # LIBREDESK_UPLOAD_ROOT at the in-container path; it must exist at startup.
+    # volumes:
+    #   - /var/lib/libredesk-mcp/uploads:/uploads:ro
+
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:9100/healthz"]
+      interval: 30s
+      timeout: 3s
+      start_period: 5s
+      retries: 3
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
