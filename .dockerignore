@@ -1,0 +1,20 @@
+.git
+.gitignore
+.npmignore
+node_modules
+dist
+test
+*.log
+.DS_Store
+
+# Secrets — must never end up in a layer. example.env is the tracked template
+# and is excluded too: the container gets its values via --env-file / env_file.
+.env
+.env.*
+example.env
+
+# Not build inputs, but deliberately left in the context: builders that take the
+# context as a tarball (Kaniko and friends) read the Dockerfile out of it, and
+# nothing here COPYs them, so their presence costs no layer and no cache.
+README.md
+LICENSE
